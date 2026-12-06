@@ -9,6 +9,14 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-05
+
+### Changed
+
+- **The `dead_letter` unknown-URN strategy with no DLQ is a logged terminal drop (ADR-0044).** With `UnknownUrnStrategy = dead_letter` and no `DeadLetterQueueUrl` the consumer deleted the message without a trace. It still never writes and still deletes, but now writes exactly one `System.Diagnostics.Trace` warning: `BabelQueue.Sqs: terminal drop, no dead-letter queue is configured: reason=dead_letter_disabled meta_id=... trace_id=... queue=orders attempts=2`. Not written when a `DeadLetterQueueUrl` is set, for `UnknownUrnStrategy = delete`, for an `OnUnknownUrn` hook, or for the paths SQS owns (visibility expiry and the queue's `RedrivePolicy` for an exhausted handler, a `fail` unknown URN, and a poison or version-gated body with no DLQ), which are not terminal drops and are unchanged. A failing trace listener never reaches the settle path.
+- Envelope unchanged (`schema_version` stays `1`); no new `BabelQueue.Core` requirement; the vendored conformance pin is unchanged (there is no new case for this transport).
+
+
 ## [1.6.0] - 2026-11-11
 
 ### Added
