@@ -153,14 +153,15 @@ public sealed class SqsConsumer
             return;
         }
 
-        var envelope = Reconcile(
-            EnvelopeCodec.Decode(message.Body ?? string.Empty),
-            ReceiveCount(message));
+        var (decoded, bodyRejection) = DecodeBody(message.Body ?? string.Empty);
+        var envelope = Reconcile(decoded, ReceiveCount(message));
 
-        if (!EnvelopeCodec.Accepts(envelope))
+        if (bodyRejection is not null || !EnvelopeCodec.Accepts(envelope))
         {
             // ADR-0037 decision 2: the poison route -- the ADR-0035 record to the DLQ, never a retry.
-            var cause = new BabelQueueException("Rejected a non-conformant BabelQueue envelope from SQS.");
+            var cause = new BabelQueueException(bodyRejection is not null
+                ? "Rejected an SQS message: " + bodyRejection
+                : "Rejected a non-conformant BabelQueue envelope from SQS.");
             await SettleTerminalAsync(
                 message,
                 () => Encoding.UTF8.GetString(PoisonBody(
@@ -216,6 +217,34 @@ public sealed class SqsConsumer
         await GuardAsync(
             () => DeleteHandledAsync(message, cancellationToken),
             envelope, message, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Decodes <paramref name="body"/> and applies the ADR-0045 decision 1 verdict: a lone UTF-16 surrogate escape ANYWHERE in the body is
+    /// poison. <see cref="EnvelopeCodec.Decode(string)"/> throws on one in a string it reads and silently carries one in a member it does
+    /// not read (an unknown or forbidden member, a <c>urn</c> next to a <c>job</c>), so the core's <see cref="BodyVerdict"/>, which reads
+    /// every string and member name, is consulted for a body Decode accepted. <c>Rejection</c> is null when the body is not rejected here
+    /// (a non-conformant envelope is still rejected by <see cref="EnvelopeCodec.Accepts(Envelope)"/>).
+    /// </summary>
+    private static (Envelope Envelope, string? Rejection) DecodeBody(string body)
+    {
+        Envelope envelope;
+        try
+        {
+            envelope = EnvelopeCodec.Decode(body);
+        }
+        catch (InvalidOperationException)
+        {
+            return (new Envelope(null, null, null, null, 0, null), "the body holds a lone UTF-16 surrogate escape.");
+        }
+
+        if (EnvelopeCodec.Accepts(envelope) && BodyVerdict.Classify(body) is { IsPoison: true } verdict)
+        {
+            var cause = verdict.Cause ?? "the body is poison";
+            return (envelope, cause.EndsWith('.') ? cause : cause + ".");
+        }
+
+        return (envelope, null);
     }
 
     /// <summary>
