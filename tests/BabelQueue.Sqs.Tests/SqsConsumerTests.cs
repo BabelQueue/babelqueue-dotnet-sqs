@@ -578,6 +578,122 @@ public sealed class SqsConsumerTests
         mock.Verify(c => c.ChangeMessageVisibilityAsync(It.IsAny<ChangeMessageVisibilityRequest>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    // ADR-0045 decision 1: a lone surrogate escape ANYWHERE in the body is poison. The first four positions are ones
+    // EnvelopeCodec.Decode reads (it throws); the rest it does not (unknown/forbidden member, urn next to a job): the core BodyVerdict catches them.
+    public static readonly string[] LoneSurrogateBodies =
+    {
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"v\":\"\\ud800\"},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"\\ud800\":1},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\\udc00\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t\\ud800x\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"\\ud800\":1}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":[{\"k\":\"\\udc00\"}]}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"x\":\"\\ud800\"}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"timestamp\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"urn\":\"\\ud800\"}",
+    };
+
+    public static IEnumerable<object[]> LoneSurrogateCases() => LoneSurrogateBodies.Select(b => new object[] { b });
+
+    // ADR-0045: a lone UTF-16 surrogate escape in any string or member name is poison. System.Text.Json cannot materialise it,
+    // so Decode used to throw out of PollAsync and leave the message unsettled.
+    [Theory]
+    [MemberData(nameof(LoneSurrogateCases))]
+    public async Task LoneSurrogateBodyIsPoisonNeverReachesTheHandlerAndIsWrappedUnchangedThenDeleted(string body)
+    {
+        var (mock, sent) = MockWithDlq(Seed(body, 1));
+        var calls = 0;
+        Exception? reported = null;
+        var options = new SqsConsumerOptions { DeadLetterQueueUrl = Dlq, OnError = (e, _, _) => reported = e };
+
+        var processed = await new SqsConsumer(mock.Object, Url, CountingHandler(() => calls++), options).PollAsync();
+
+        Assert.Equal(1, processed);
+        Assert.Equal(0, calls);
+        Assert.NotNull(reported);
+        Assert.DoesNotContain("..", reported!.Message, StringComparison.Ordinal);
+        using var doc = System.Text.Json.JsonDocument.Parse(Assert.Single(sent).MessageBody);
+        Assert.Equal(body, doc.RootElement.GetProperty("raw").GetString());
+        Assert.False(doc.RootElement.TryGetProperty("raw_encoding", out _));
+        Assert.Equal("poison", doc.RootElement.GetProperty("dead_letter").GetProperty("reason").GetString());
+        mock.Verify(c => c.DeleteMessageAsync(It.IsAny<DeleteMessageRequest>(), It.IsAny<CancellationToken>()), Times.Once);
+        mock.Verify(c => c.ChangeMessageVisibilityAsync(It.IsAny<ChangeMessageVisibilityRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    // Behaviour change (MINOR): the core BodyVerdict (the contract's identity_verdict rules, conformance) also rejects a known member of the
+    // wrong JSON type. These bodies decode and pass Accepts, so they used to reach the handler; the contract calls them poison.
+    public static readonly string[] ContractPoisonBodies =
+    {
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"attempts\":\"1\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"attempts\":1.0}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"created_at\":\"2026-12-06T00:00:00Z\"}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"queue\":5}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"dead_letter\":5}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"dead_letter\":{\"failed_at\":1.5}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"n\":1e400},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"trace_id\":5,\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+    };
+
+    public static IEnumerable<object[]> ContractPoisonCases() => ContractPoisonBodies.Select(b => new object[] { b });
+
+    [Theory]
+    [MemberData(nameof(ContractPoisonCases))]
+    public async Task ABodyTheContractCallsPoisonIsPoisonEvenThoughTheCodecAcceptsIt(string body)
+    {
+        Assert.True(EnvelopeCodec.Accepts(EnvelopeCodec.Decode(body)), "premise: the codec accepts it, so only the body verdict can reject it");
+        var (mock, sent) = MockWithDlq(Seed(body, 1));
+        var calls = 0;
+        Exception? reported = null;
+        var options = new SqsConsumerOptions { DeadLetterQueueUrl = Dlq, OnError = (e, _, _) => reported = e };
+
+        await new SqsConsumer(mock.Object, Url, CountingHandler(() => calls++), options).PollAsync();
+
+        Assert.Equal(0, calls);
+        Assert.NotNull(reported);
+        Assert.DoesNotContain("..", reported!.Message, StringComparison.Ordinal);
+        var record = Assert.Single(sent).MessageBody;
+        using var doc = System.Text.Json.JsonDocument.Parse(record);
+        if (body.Contains("\"dead_letter\"", StringComparison.Ordinal))
+        {
+            Assert.Equal(body, doc.RootElement.GetProperty("raw").GetString()); // // ADR-0035 section 1: a strict JSON object without a top-level dead_letter member is spliced byte for byte, any other body is wrapped
+        }
+        else
+        {
+            Assert.StartsWith(body[..^1] + ",\"dead_letter\":", record, StringComparison.Ordinal);
+        }
+
+        Assert.Equal("poison", doc.RootElement.GetProperty("dead_letter").GetProperty("reason").GetString());
+        mock.Verify(c => c.DeleteMessageAsync(It.IsAny<DeleteMessageRequest>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task LoneSurrogateBodyWithoutADlqIsLeftToTheNativeRedrivePolicyAndTheLoopSurvives()
+    {
+        var (mock, sent) = MockWithDlq(Seed("{\"job\":\"urn:babel:orders:created\",\"data\":{\"v\":\"\\ud800\"},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}", 1));
+        var calls = 0;
+
+        var processed = await new SqsConsumer(mock.Object, Url, CountingHandler(() => calls++)).PollAsync();
+
+        Assert.Equal(1, processed);
+        Assert.Equal(0, calls);
+        Assert.Empty(sent);
+        mock.Verify(c => c.DeleteMessageAsync(It.IsAny<DeleteMessageRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+        mock.Verify(c => c.ChangeMessageVisibilityAsync(It.IsAny<ChangeMessageVisibilityRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ValidSurrogatePairBodyIsNotPoison()
+    {
+        var mock = MockReceiving(Seed("{\"job\":\"urn:babel:orders:created\",\"data\":{\"v\":\"\\ud83d\\ude00\"},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}", 1));
+        var calls = 0;
+
+        await new SqsConsumer(mock.Object, Url, CountingHandler(() => calls++)).PollAsync();
+
+        Assert.Equal(1, calls);
+        mock.Verify(c => c.DeleteMessageAsync(It.IsAny<DeleteMessageRequest>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Fact]
     public async Task NonJsonPoisonBodyIsWrappedAsRaw()
     {

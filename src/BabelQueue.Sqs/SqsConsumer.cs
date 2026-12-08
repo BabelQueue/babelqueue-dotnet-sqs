@@ -42,6 +42,15 @@ namespace BabelQueue.Sqs;
 /// with a DLQ URL the ADR-0035 record (<c>reason: "poison"</c>) is written to the DLQ and the message deleted after the
 /// write; with no DLQ it is left to the native mechanism.
 /// </para>
+/// <para>
+/// <b>Terminal drops (ADR-0044).</b> The one message this consumer itself deletes without handling and keeps nowhere is an
+/// unknown URN under <c>UnknownUrnStrategy = dead_letter</c> with no <see cref="SqsConsumerOptions.DeadLetterQueueUrl"/>: it
+/// never writes, it is deleted, and exactly one <see cref="Trace.TraceWarning(string)"/> record is written
+/// (<c>reason=dead_letter_disabled</c>, <c>meta_id</c>, <c>trace_id</c>, <c>queue</c>, <c>attempts</c>). Everything SQS owns is
+/// not a terminal drop and stays unchanged: an exhausted handler failure and an unknown URN under <c>fail</c> are left to
+/// visibility expiry and the queue's <c>RedrivePolicy</c> (the SDK never deletes them), and a poison or version-gated body
+/// with no DLQ is handed to the native mechanism. An explicit <c>delete</c> needs no warning.
+/// </para>
 /// </summary>
 public sealed class SqsConsumer
 {
@@ -144,14 +153,15 @@ public sealed class SqsConsumer
             return;
         }
 
-        var envelope = Reconcile(
-            EnvelopeCodec.Decode(message.Body ?? string.Empty),
-            ReceiveCount(message));
+        var (decoded, bodyRejection) = DecodeBody(message.Body ?? string.Empty);
+        var envelope = Reconcile(decoded, ReceiveCount(message));
 
-        if (!EnvelopeCodec.Accepts(envelope))
+        if (bodyRejection is not null || !EnvelopeCodec.Accepts(envelope))
         {
             // ADR-0037 decision 2: the poison route -- the ADR-0035 record to the DLQ, never a retry.
-            var cause = new BabelQueueException("Rejected a non-conformant BabelQueue envelope from SQS.");
+            var cause = new BabelQueueException(bodyRejection is not null
+                ? "Rejected an SQS message: " + bodyRejection
+                : "Rejected a non-conformant BabelQueue envelope from SQS.");
             await SettleTerminalAsync(
                 message,
                 () => Encoding.UTF8.GetString(PoisonBody(
@@ -207,6 +217,34 @@ public sealed class SqsConsumer
         await GuardAsync(
             () => DeleteHandledAsync(message, cancellationToken),
             envelope, message, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Decodes <paramref name="body"/> and applies the ADR-0045 decision 1 verdict: a lone UTF-16 surrogate escape ANYWHERE in the body is
+    /// poison. <see cref="EnvelopeCodec.Decode(string)"/> throws on one in a string it reads and silently carries one in a member it does
+    /// not read (an unknown or forbidden member, a <c>urn</c> next to a <c>job</c>), so the core's <see cref="BodyVerdict"/>, which reads
+    /// every string and member name, is consulted for a body Decode accepted. <c>Rejection</c> is null when the body is not rejected here
+    /// (a non-conformant envelope is still rejected by <see cref="EnvelopeCodec.Accepts(Envelope)"/>).
+    /// </summary>
+    private static (Envelope Envelope, string? Rejection) DecodeBody(string body)
+    {
+        Envelope envelope;
+        try
+        {
+            envelope = EnvelopeCodec.Decode(body);
+        }
+        catch (InvalidOperationException)
+        {
+            return (new Envelope(null, null, null, null, 0, null), "the body holds a lone UTF-16 surrogate escape.");
+        }
+
+        if (EnvelopeCodec.Accepts(envelope) && BodyVerdict.Classify(body) is { IsPoison: true } verdict)
+        {
+            var cause = verdict.Cause ?? "the body is poison";
+            return (envelope, cause.EndsWith('.') ? cause : cause + ".");
+        }
+
+        return (envelope, null);
     }
 
     /// <summary>
@@ -389,12 +427,15 @@ public sealed class SqsConsumer
     /// <summary>
     /// Sends the envelope, annotated with a <c>dead_letter</c> block (reason
     /// <c>unknown_urn</c>), to the configured DLQ. No DLQ configured: no-op (the caller
-    /// then deletes — the documented degrade-to-delete).
+    /// then deletes — a logged terminal drop, ADR-0044).
     /// </summary>
     private async Task DeadLetterAsync(Envelope envelope, CancellationToken cancellationToken)
     {
         if (string.IsNullOrEmpty(_options.DeadLetterQueueUrl))
         {
+            // The caller deletes right after: with no DLQ the dead_letter strategy never writes and is a logged
+            // terminal drop (ADR-0044).
+            WarnTerminalDrop(envelope);
             return;
         }
 
@@ -426,6 +467,29 @@ public sealed class SqsConsumer
                 IsBlankQueue(envelope.Meta?.Queue) ? SqsPublisher.QueueName(_queueUrl) : envelope.Meta!.Queue!,
                 SqsPublisher.QueueName(_options.DeadLetterQueueUrl),
                 "unknown_urn"));
+        }
+    }
+
+    /// <summary>
+    /// The terminal-drop warning (ADR-0044 decision 2): exactly one <see cref="Trace.TraceWarning(string)"/> record of
+    /// <c>key=value</c> pairs. <c>reason</c> is always <c>dead_letter_disabled</c> on SQS (the other drops are native).
+    /// A failing trace listener never reaches the settle path.
+    /// </summary>
+    private void WarnTerminalDrop(Envelope envelope)
+    {
+        var text = string.Create(
+            CultureInfo.InvariantCulture,
+            $"BabelQueue.Sqs: terminal drop, no dead-letter queue is configured: reason=dead_letter_disabled "
+            + $"meta_id={envelope.Meta?.Id} trace_id={envelope.TraceId} queue={SqsPublisher.QueueName(_queueUrl)} "
+            + $"attempts={envelope.Attempts}");
+        try
+        {
+            Trace.TraceWarning(text);
+        }
+#pragma warning disable CA1031 // A failing warning sink must never reach the settle path.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
         }
     }
 

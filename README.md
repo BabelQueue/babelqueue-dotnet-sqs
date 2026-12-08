@@ -91,7 +91,7 @@ when set, takes precedence and the message is then deleted):
 | `fail` (default) | `OnError(UnknownUrnException)`; the message is left to SQS |
 | `delete` | `DeleteMessage` |
 | `release` | `ChangeMessageVisibility(UnknownUrnReleaseDelaySeconds)` — default `0`, same poison-loop caveat |
-| `dead_letter` | send to `DeadLetterQueueUrl` with a `dead_letter` block (reason `unknown_urn`), then delete; no DLQ URL → delete |
+| `dead_letter` | send to `DeadLetterQueueUrl` with a `dead_letter` block (reason `unknown_urn`), then delete; no DLQ URL → nothing is written, the message is deleted and **one** `Trace` warning is written (a terminal drop, ADR-0044: `BabelQueue.Sqs: terminal drop, … reason=dead_letter_disabled meta_id=… trace_id=… queue=… attempts=…`) |
 
 The DLQ is named `<queue>-dlq` (an SQS queue name cannot contain a dot). A FIFO DLQ (`<queue>-dlq.fifo`) is sent with `MessageGroupId = meta.queue` and
 `MessageDeduplicationId = meta.id`. Any other strategy string is rejected by the constructor.
