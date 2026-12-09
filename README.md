@@ -160,7 +160,7 @@ publish is byte-identical to `PublishAsync`. Requires `BabelQueue.Core 1.14.0`.
 dotnet test
 ```
 
-`IAmazonSQS` is an interface, so the unit tests mock it with Moq — no AWS, no network. The vendored conformance suite (v1.8.0: `poison_dlq`, `version_gate_sqs`) is run too.
+`IAmazonSQS` is an interface, so the unit tests mock it with Moq — no AWS, no network. The vendored conformance suite (v1.13.0: `poison_dlq`, `version_gate_sqs`) is run too.
 
 ## License
 
