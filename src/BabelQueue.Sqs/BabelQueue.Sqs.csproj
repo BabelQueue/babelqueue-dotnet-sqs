@@ -16,16 +16,16 @@
 
     <!-- NuGet package metadata -->
     <PackageId>BabelQueue.Sqs</PackageId>
-    <Version>1.9.0</Version>
+    <Version>1.9.1</Version>
     <Authors>Muhammet Şafak</Authors>
     <Company>BabelQueue</Company>
-    <Description>Amazon SQS transport for BabelQueue — a canonical-envelope publisher and a URN-routed consumer over the AWS SDK for .NET, on the framework-agnostic core.</Description>
+    <Description>BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Amazon SQS transport for .NET.</Description>
     <PackageProjectUrl>https://babelqueue.com</PackageProjectUrl>
     <RepositoryUrl>https://github.com/BabelQueue/babelqueue-dotnet-sqs</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageTags>babelqueue;sqs;aws;queue;polyglot;messaging</PackageTags>
+    <PackageTags>babelqueue;queue;message-queue;polyglot;cross-language;interoperability;message-envelope;json;messaging;microservices;dotnet;amazon-sqs;sqs;aws</PackageTags>
     <Copyright>Copyright (c) 2026 Muhammet Şafak</Copyright>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
